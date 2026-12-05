@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="moodist-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E1B4B"/>
+      <stop offset="55%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+    <linearGradient id="moodist-wave" x1="16" y1="20" x2="48" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CCFBF1"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#moodist-bg)"/>
+  <rect x="15" y="28" width="5" height="8" rx="2.5" fill="url(#moodist-wave)" opacity="0.78"/>
+  <rect x="23" y="21" width="5" height="22" rx="2.5" fill="url(#moodist-wave)" opacity="0.92"/>
+  <rect x="31" y="15" width="5" height="34" rx="2.5" fill="url(#moodist-wave)"/>
+  <rect x="39" y="23" width="5" height="18" rx="2.5" fill="url(#moodist-wave)" opacity="0.9"/>
+  <rect x="47" y="27" width="4" height="10" rx="2" fill="url(#moodist-wave)" opacity="0.75"/>
+</svg>

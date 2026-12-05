@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="moodist-play-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#047857"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#moodist-play-bg)"/>
+  <rect x="16" y="25" width="5" height="14" rx="2.5" fill="#FFFFFF" opacity="0.85"/>
+  <rect x="24" y="17" width="5" height="30" rx="2.5" fill="#FFFFFF"/>
+  <rect x="32" y="21" width="5" height="22" rx="2.5" fill="#FFFFFF" opacity="0.92"/>
+  <rect x="40" y="15" width="5" height="34" rx="2.5" fill="#FFFFFF"/>
+  <rect x="48" y="26" width="4" height="12" rx="2" fill="#FFFFFF" opacity="0.85"/>
+</svg>

@@ -1,15 +1,20 @@
-Ambient sounds for focus and calm
+# Wox.Plugin.Moodist
+
+Sandboxed Rust/WASM ambient sound mixer for focus and calm on macOS, Windows, and Linux. Inspired by https://github.com/remvze/moodist.
 
 ![](snipaste.png)
 
-# Installation
+## Features
 
-`wpm install moodist` or [Install](wox://query?q=wpm%20install%20moodist)
+- 75 built-in ambient sounds across 9 categories (`rain`, `nature`, `places`, `animals`, `urban`, `transport`, `noise`, `binaural`, `things`)
+- Mix and loop multiple ambient sounds concurrently via Wox's native `PlayAudio` (`ambient`) API without interrupting music/radio playback
+- Per-track volume adjustment (`+20%` / `-20%`), `moodist stop` command, and fuzzy/pinyin search
+- Zero external runtime dependencies or child processes
 
-# Usage
+## Build & Package
 
-- `moodist ` to show the moodist
-
-# Declaration
-
-Inspired by https://github.com/remvze/moodist
+```bash
+rustup target add wasm32-wasip1
+make test
+make package
+```
