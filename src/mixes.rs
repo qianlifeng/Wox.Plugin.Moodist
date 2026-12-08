@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use wox_plugin::{
-    Context, LogLevel, MatchStringsOption, QueryResult, QueryResultAction, RefreshQueryParam,
-    SetSettingOption, ShowToastMsgOption, WoxApi, WoxImage,
+    Context, LogLevel, MatchStringsOption, PluginResult, QueryResult, QueryResultAction,
+    QueryResultRestore, RefreshQueryParam, SetSettingOption, ShowToastMsgOption, WoxApi, WoxImage,
 };
 
 use super::{
@@ -258,6 +258,86 @@ fn play_mix(
     Ok(())
 }
 
+fn build_mix_result(
+    ctx: &Context,
+    api: &WoxApi,
+    mix: SoundMix,
+    score: i64,
+    playing: &HashMap<String, PlayingTrack>,
+    state: &Arc<Mutex<MoodistState>>,
+) -> QueryResult {
+    let subtitle = mix
+        .tracks
+        .keys()
+        .filter_map(|id| SOUNDS.iter().find(|sound| sound.id == id))
+        .map(|sound| api.get_translation(ctx, sound.name_i18n))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let is_playing = mix.tracks.len() >= MIN_MIX_TRACKS
+        && mix.tracks.len() == playing.len()
+        && mix.tracks.iter().all(|(id, volume)| {
+            playing
+                .get(id)
+                .is_some_and(|track| track.volume == clamp_volume(*volume))
+        });
+    let identity_key = format!("moodist:mix:{}", mix.name);
+    let restore_data = HashMap::from([
+        ("kind".to_string(), "mix".to_string()),
+        ("name".to_string(), mix.name.clone()),
+    ]);
+    let title = if mix.name.starts_with("i18n:") {
+        // Wox interprets this prefix as a translation key.
+        format!("\u{200b}{}", mix.name)
+    } else {
+        mix.name.clone()
+    };
+    let mix = Arc::new(mix);
+    let [rename_action, delete_action] = management_actions(ctx, api, Arc::clone(&mix));
+    let play_state = Arc::clone(state);
+    let play_action = api
+        .action(ctx, "i18n:action_play_mix", move |cb_ctx, cb_api, _| {
+            if let Err(err) = play_mix(cb_ctx, cb_api, &play_state, &mix) {
+                cb_api.log(
+                    cb_ctx,
+                    LogLevel::Error,
+                    format!("Failed to play Moodist mix: {err}"),
+                );
+                notify(cb_ctx, cb_api, "i18n:mix_play_failed");
+            }
+            cb_api.refresh_query(cb_ctx, RefreshQueryParam::default());
+        })
+        .with_icon(WoxImage::svg(PLAY_ICON_SVG))
+        .with_default(true)
+        .with_prevent_hide(true);
+    let mut result = QueryResult::new(title)
+        .with_subtitle(subtitle)
+        .with_identity_key(identity_key)
+        .with_restore(QueryResultRestore::new().with_data(restore_data))
+        .with_icon(WoxImage::svg(MIX_ICON_SVG))
+        .with_score(score)
+        .with_actions(vec![play_action, rename_action, delete_action]);
+    result.group = "i18n:group_mixes".to_string();
+    result.group_score = 950;
+    if is_playing {
+        result.tails.push(build_playing_status_tail(ctx, api));
+    }
+    result
+}
+
+pub(super) fn restore_result(
+    ctx: &Context,
+    api: &WoxApi,
+    name: &str,
+    playing: &HashMap<String, PlayingTrack>,
+    state: &Arc<Mutex<MoodistState>>,
+) -> PluginResult<Option<QueryResult>> {
+    let mixes = load_mixes(ctx, api).map_err(|err| format!("Failed to load Moodist mixes: {err}"))?;
+    let Some(mix) = mixes.into_iter().find(|mix| mix.name == name) else {
+        return Ok(None);
+    };
+    Ok(Some(build_mix_result(ctx, api, mix, 0, playing, state)))
+}
+
 pub(super) fn query_results(
     ctx: &Context,
     api: &WoxApi,
@@ -285,58 +365,6 @@ pub(super) fn query_results(
 
     matched
         .into_iter()
-        .map(|(mix, score)| {
-            let subtitle = mix
-                .tracks
-                .keys()
-                .filter_map(|id| SOUNDS.iter().find(|sound| sound.id == id))
-                .map(|sound| api.get_translation(ctx, sound.name_i18n))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let is_playing = mix.tracks.len() >= MIN_MIX_TRACKS
-                && mix.tracks.len() == playing.len()
-                && mix.tracks.iter().all(|(id, volume)| {
-                    playing
-                        .get(id)
-                        .is_some_and(|track| track.volume == clamp_volume(*volume))
-                });
-            let identity_key = format!("moodist:mix:{}", mix.name);
-            let title = if mix.name.starts_with("i18n:") {
-                // Wox interprets this prefix as a translation key.
-                format!("\u{200b}{}", mix.name)
-            } else {
-                mix.name.clone()
-            };
-            let mix = Arc::new(mix);
-            let [rename_action, delete_action] = management_actions(ctx, api, Arc::clone(&mix));
-            let play_state = Arc::clone(state);
-            let play_action = api
-                .action(ctx, "i18n:action_play_mix", move |cb_ctx, cb_api, _| {
-                    if let Err(err) = play_mix(cb_ctx, cb_api, &play_state, &mix) {
-                        cb_api.log(
-                            cb_ctx,
-                            LogLevel::Error,
-                            format!("Failed to play Moodist mix: {err}"),
-                        );
-                        notify(cb_ctx, cb_api, "i18n:mix_play_failed");
-                    }
-                    cb_api.refresh_query(cb_ctx, RefreshQueryParam::default());
-                })
-                .with_icon(WoxImage::svg(PLAY_ICON_SVG))
-                .with_default(true)
-                .with_prevent_hide(true);
-            let mut result = QueryResult::new(title)
-                .with_subtitle(subtitle)
-                .with_identity_key(identity_key)
-                .with_icon(WoxImage::svg(MIX_ICON_SVG))
-                .with_score(score)
-                .with_actions(vec![play_action, rename_action, delete_action]);
-            result.group = "i18n:group_mixes".to_string();
-            result.group_score = 950;
-            if is_playing {
-                result.tails.push(build_playing_status_tail(ctx, api));
-            }
-            result
-        })
+        .map(|(mix, score)| build_mix_result(ctx, api, mix, score, playing, state))
         .collect()
 }

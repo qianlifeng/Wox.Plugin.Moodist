@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex};
 use wox_plugin::{
     export_wox_plugin, AudioControlAction, Context, ControlAudioOption, InitParams, LogLevel,
     MatchStringsOption, PlayAudioOption, PluginResult, Query, QueryResponse, QueryResult,
-    QueryResultAction, QueryResultTail, ReadCacheOption, RefreshQueryParam, ShowToastMsgOption,
-    UpdatableResult, WoxApi, WoxImage, WoxPlugin, WriteCacheOption,
+    QueryResultAction, QueryResultRestore, QueryResultTail, ReadCacheOption, RefreshQueryParam,
+    RestoreQueryResultRequest, ShowToastMsgOption, UpdatableResult, WoxApi, WoxImage, WoxPlugin,
+    WriteCacheOption,
 };
 
 mod mixes;
@@ -496,12 +497,49 @@ fn build_sound_result(
         .with_subtitle(subtitle)
         .with_icon(WoxImage::relative_path(sound.icon_path))
         .with_identity_key(format!("moodist:{}", sound.id))
+        .with_restore(QueryResultRestore::new().with_data(HashMap::from([
+            ("kind".to_string(), "sound".to_string()),
+            ("id".to_string(), sound.id.to_string()),
+        ])))
         .with_score(score)
         .with_tails(tails)
         .with_actions(actions);
     result.group = group.to_string();
     result.group_score = group_score;
     result
+}
+
+fn build_stop_all_result(
+    ctx: &Context,
+    api: &WoxApi,
+    state: &Arc<Mutex<MoodistState>>,
+) -> QueryResult {
+    let active_count = state.lock().unwrap().playing.len();
+    let subtitle = if active_count > 0 {
+        api.get_translation(ctx, "i18n:stop_all_subtitle")
+            .replacen("%d", &active_count.to_string(), 1)
+    } else {
+        api.get_translation(ctx, "i18n:stop_all_empty_subtitle")
+    };
+    let state_clone = Arc::clone(state);
+    let mut action = api.action(ctx, "i18n:action_stop_all", move |cb_ctx, cb_api, _| {
+        stop_all_sessions(cb_ctx, cb_api, &state_clone);
+        cb_api.refresh_query(cb_ctx, RefreshQueryParam::default());
+    });
+    action.is_default = true;
+    action.prevent_hide_after_action = true;
+    action.icon = WoxImage::svg(STOP_ICON_SVG);
+
+    QueryResult::new("i18n:stop_all_title")
+        .with_subtitle(subtitle)
+        .with_icon(WoxImage::relative_path("images/app.svg"))
+        .with_identity_key("moodist:command:stop")
+        .with_restore(
+            QueryResultRestore::new()
+                .with_data(HashMap::from([("kind".to_string(), "stop".to_string())]))
+                .with_exclude_from_homepage(true),
+        )
+        .with_actions(vec![action])
 }
 
 impl WoxPlugin for MoodistPlugin {
@@ -524,28 +562,11 @@ impl WoxPlugin for MoodistPlugin {
 
     fn query(&mut self, ctx: &Context, api: &WoxApi, query: Query) -> PluginResult<QueryResponse> {
         if query.command == "stop" {
-            let active_count = self.state.lock().unwrap().playing.len();
-            let subtitle = if active_count > 0 {
-                api.get_translation(ctx, "i18n:stop_all_subtitle")
-                    .replacen("%d", &active_count.to_string(), 1)
-            } else {
-                api.get_translation(ctx, "i18n:stop_all_empty_subtitle")
-            };
-            let state_clone = Arc::clone(&self.state);
-            let mut action = api.action(ctx, "i18n:action_stop_all", move |cb_ctx, cb_api, _| {
-                stop_all_sessions(cb_ctx, cb_api, &state_clone);
-                cb_api.refresh_query(cb_ctx, RefreshQueryParam::default());
-            });
-            action.is_default = true;
-            action.prevent_hide_after_action = true;
-            action.icon = WoxImage::svg(STOP_ICON_SVG);
-
-            return Ok(QueryResponse::from_results(vec![QueryResult::new(
-                "i18n:stop_all_title",
-            )
-            .with_subtitle(subtitle)
-            .with_icon(WoxImage::relative_path("images/app.svg"))
-            .with_actions(vec![action])]));
+            return Ok(QueryResponse::from_results(vec![build_stop_all_result(
+                ctx,
+                api,
+                &self.state,
+            )]));
         }
 
         let search = query.search.trim();
@@ -621,6 +642,68 @@ impl WoxPlugin for MoodistPlugin {
         ));
 
         Ok(QueryResponse::from_results(results))
+    }
+
+    fn restore_query_result(
+        &mut self,
+        ctx: &Context,
+        api: &WoxApi,
+        request: RestoreQueryResultRequest,
+    ) -> PluginResult<Option<QueryResult>> {
+        let kind = request.data.get("kind").map(String::as_str).unwrap_or("");
+        if kind == "stop" || request.identity_key == "moodist:command:stop" {
+            return Ok(Some(build_stop_all_result(ctx, api, &self.state)));
+        }
+        if kind == "mix" || request.identity_key.starts_with("moodist:mix:") {
+            let name = request
+                .data
+                .get("name")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| request.identity_key.strip_prefix("moodist:mix:"))
+                .unwrap_or("");
+            if name.is_empty() {
+                return Ok(None);
+            }
+            let playing_snapshot = self
+                .state
+                .lock()
+                .map(|guard| guard.playing.clone())
+                .unwrap_or_default();
+            return mixes::restore_result(ctx, api, name, &playing_snapshot, &self.state);
+        }
+
+        let sound_id = request
+            .data
+            .get("id")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| request.identity_key.strip_prefix("moodist:"))
+            .unwrap_or("");
+        let Some((idx, sound)) = SOUNDS
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.id == sound_id)
+        else {
+            return Ok(None);
+        };
+        let (playing_snapshot, counts_snapshot) = {
+            let guard = self.state.lock().unwrap();
+            (guard.playing.clone(), guard.play_counts.clone())
+        };
+        let play_count = counts_snapshot.get(sound.id).copied().unwrap_or(0);
+        Ok(Some(build_sound_result(
+            ctx,
+            api,
+            sound,
+            idx,
+            0,
+            false,
+            playing_snapshot.get(sound.id),
+            play_count,
+            playing_snapshot.len(),
+            &self.state,
+        )))
     }
 }
 
