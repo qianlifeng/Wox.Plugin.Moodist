@@ -6,7 +6,7 @@
   "Name": "i18n:plugin_name",
   "Description": "i18n:plugin_description",
   "Author": "qianlifeng",
-  "Version": "1.0.0",
+  "Version": "1.1.0",
   "MinWoxVersion": "2.5.2",
   "Runtime": "WASM",
   "Website": "https://github.com/qianlifeng/Wox.Plugin.Moodist",
@@ -36,8 +36,23 @@
       "Name": "ignoreAutoScore"
     }
   ],
+  "Widgets": [
+    {
+      "Id": "saved-mixes",
+      "Name": "i18n:widget_name",
+      "Template": "list",
+      "Title": "i18n:widget_name",
+      "TitleIcon": "relative:images/app.svg",
+      "HideShortcutBadges": true
+    }
+  ],
   "I18n": {
     "en_US": {
+      "widget_play_mix": "Play {title}",
+      "widget_pause_mix": "Pause {title}",
+      "action_pause_mix": "Pause Mix",
+      "widget_name": "Saved mixes",
+      "widget_empty": "No saved mixes",
       "plugin_name": "Moodist",
       "plugin_description": "Ambient sounds for focus and calm. Inspired by https://github.com/remvze/moodist",
       "cmd_stop_description": "Stop all playing ambient sounds",
@@ -153,6 +168,11 @@
       "sound_traffic": "Traffic"
     },
     "zh_CN": {
+      "widget_play_mix": "播放「{title}」",
+      "widget_pause_mix": "暂停「{title}」",
+      "action_pause_mix": "暂停混响",
+      "widget_name": "已保存的混响",
+      "widget_empty": "还没有保存的混响",
       "plugin_name": "Moodist",
       "plugin_description": "专注与放松的环境白噪音（灵感来自 https://github.com/remvze/moodist）",
       "cmd_stop_description": "停止所有正在播放的环境音",

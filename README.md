@@ -18,3 +18,9 @@ rustup target add wasm32-wasip1
 make test
 make package
 ```
+
+## Homepage widget
+
+**Saved mixes** lists your saved sound mixes. Double-click a mix to play it at its saved volumes. Double-click it again to pause, or double-click another mix to switch. Find it in Wox Settings under **UI → Widgets → Manage widgets**.
+
+Building this version requires a sibling Wox checkout with the homepage widget SDK in `../Wox/wox.plugin.rust`.

@@ -9,8 +9,8 @@ use wox_plugin::{
 };
 
 use super::{
-    build_playing_status_tail, clamp_volume, set_sound_volume, start_sound, stop_sound,
-    MoodistState, PlayingTrack, PLAY_ICON_SVG, SOUNDS,
+    build_playing_status_tail, clamp_volume, set_sound_paused, set_sound_volume, start_sound,
+    stop_sound, MoodistState, SoundSession, PLAY_ICON_SVG, SOUNDS,
 };
 
 pub(super) const MIN_MIX_TRACKS: usize = 2;
@@ -24,6 +24,19 @@ const DELETE_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="
 struct SoundMix {
     name: String,
     tracks: BTreeMap<String, i32>,
+}
+
+impl SoundMix {
+    // Presets can use the same sounds at different volumes.
+    fn is_playing(&self, playing: &HashMap<String, SoundSession>) -> bool {
+        self.tracks.len() >= MIN_MIX_TRACKS
+            && self.tracks.len() == playing.len()
+            && self.tracks.iter().all(|(id, volume)| {
+                playing
+                    .get(id)
+                    .is_some_and(|track| track.volume == clamp_volume(*volume))
+            })
+    }
 }
 
 fn load_mixes(ctx: &Context, api: &WoxApi) -> serde_json::Result<Vec<SoundMix>> {
@@ -122,8 +135,7 @@ pub(super) fn create_action(
                 let tracks: BTreeMap<_, _> = state
                     .lock()
                     .unwrap()
-                    .playing
-                    .iter()
+                    .playing()
                     .map(|(sound_id, track)| (sound_id.clone(), track.volume))
                     .collect();
                 if tracks.len() < MIN_MIX_TRACKS {
@@ -212,7 +224,7 @@ fn play_mix(
         })
         .collect::<Result<_, String>>()?;
 
-    let previous = state.lock().unwrap().playing.clone();
+    let previous = state.lock().unwrap().sessions.clone();
     let mut started = Vec::new();
     let mut adjusted = Vec::new();
     // Prepare the requested tracks before stopping the sounds they replace.
@@ -234,7 +246,13 @@ fn play_mix(
                 adjusted.push((sound.id, track));
             }
         }
-        Ok(())
+        let paused = targets.iter().filter_map(|(sound, _)| {
+            previous
+                .get(sound.id)
+                .filter(|track| track.paused)
+                .map(|track| (sound.id, track))
+        });
+        set_mix_paused(ctx, api, state, paused, false)
     })();
     if prepared.is_err() {
         for (sound_id, track) in adjusted {
@@ -258,12 +276,35 @@ fn play_mix(
     Ok(())
 }
 
+// Undo a partial pause or resume so a failed command doesn't leave half the mix audible.
+fn set_mix_paused<'a>(
+    ctx: &Context,
+    api: &WoxApi,
+    state: &Mutex<MoodistState>,
+    tracks: impl Iterator<Item = (&'a str, &'a SoundSession)>,
+    paused: bool,
+) -> Result<(), String> {
+    let mut changed = Vec::new();
+    for (id, track) in tracks {
+        if let Err(err) = set_sound_paused(ctx, api, state, id, track, paused) {
+            for (id, track) in changed {
+                if let Err(rollback_err) = set_sound_paused(ctx, api, state, id, track, !paused) {
+                    api.log(ctx, LogLevel::Error, rollback_err);
+                }
+            }
+            return Err(err);
+        }
+        changed.push((id, track));
+    }
+    Ok(())
+}
+
 fn build_mix_result(
     ctx: &Context,
     api: &WoxApi,
     mix: SoundMix,
     score: i64,
-    playing: &HashMap<String, PlayingTrack>,
+    playing: &HashMap<String, SoundSession>,
     state: &Arc<Mutex<MoodistState>>,
 ) -> QueryResult {
     let subtitle = mix
@@ -273,13 +314,7 @@ fn build_mix_result(
         .map(|sound| api.get_translation(ctx, sound.name_i18n))
         .collect::<Vec<_>>()
         .join(" · ");
-    let is_playing = mix.tracks.len() >= MIN_MIX_TRACKS
-        && mix.tracks.len() == playing.len()
-        && mix.tracks.iter().all(|(id, volume)| {
-            playing
-                .get(id)
-                .is_some_and(|track| track.volume == clamp_volume(*volume))
-        });
+    let is_playing = mix.is_playing(playing);
     let identity_key = format!("moodist:mix:{}", mix.name);
     let restore_data = HashMap::from([
         ("kind".to_string(), "mix".to_string()),
@@ -328,7 +363,7 @@ pub(super) fn restore_result(
     ctx: &Context,
     api: &WoxApi,
     name: &str,
-    playing: &HashMap<String, PlayingTrack>,
+    playing: &HashMap<String, SoundSession>,
     state: &Arc<Mutex<MoodistState>>,
 ) -> PluginResult<Option<QueryResult>> {
     let mixes = load_mixes(ctx, api).map_err(|err| format!("Failed to load Moodist mixes: {err}"))?;
@@ -342,7 +377,7 @@ pub(super) fn query_results(
     ctx: &Context,
     api: &WoxApi,
     search: &str,
-    playing: &HashMap<String, PlayingTrack>,
+    playing: &HashMap<String, SoundSession>,
     state: &Arc<Mutex<MoodistState>>,
 ) -> Vec<QueryResult> {
     let mut mixes = load_mixes(ctx, api).unwrap_or_default();
@@ -367,4 +402,142 @@ pub(super) fn query_results(
         .into_iter()
         .map(|(mix, score)| build_mix_result(ctx, api, mix, score, playing, state))
         .collect()
+}
+
+const WIDGET_ID: &str = "saved-mixes";
+
+pub(super) fn snapshots(
+    ctx: &Context,
+    api: &WoxApi,
+    option: wox_plugin::GetWidgetSnapshotsOption,
+    playing: &HashMap<String, SoundSession>,
+) -> PluginResult<wox_plugin::GetWidgetSnapshotsResult> {
+    use wox_plugin::{
+        WidgetAction, WidgetEmptyState, WidgetItem, WidgetSnapshot, WidgetTextSpan, WidgetTextTone,
+    };
+    let mut items = Vec::new();
+    let mut actions = Vec::new();
+    let mut mixes = load_mixes(ctx, api).map_err(|e| e.to_string())?;
+    mixes.sort_by(|a, b| a.name.cmp(&b.name));
+    let play = api.get_translation(ctx, "widget_play_mix");
+    let pause = api.get_translation(ctx, "widget_pause_mix");
+    for mix in mixes.into_iter().take(12) {
+        let action = format!("play/{}", mix.name);
+        let title = if mix.name.starts_with("i18n:") {
+            format!("\u{200b}{}", mix.name)
+        } else {
+            mix.name.clone()
+        };
+        let is_playing = mix.is_playing(playing);
+        let (label, toolbar, verb) = if is_playing {
+            (&pause, "i18n:action_pause_mix", "Pause")
+        } else {
+            (&play, "i18n:action_play_mix", "Play")
+        };
+        let action_title = label.replace("{title}", &mix.name);
+        let english_title = format!("{verb} {}", mix.name);
+        items.push(WidgetItem {
+            id: mix.name,
+            title,
+            accessories: is_playing.then(|| {
+                vec![WidgetTextSpan {
+                    icon: Some("relative:images/play.svg".into()),
+                    text: "i18n:playing_status".into(),
+                    tone: Some(WidgetTextTone::Positive),
+                    ..Default::default()
+                }]
+            }),
+            action_id: Some(action.clone()),
+            ..Default::default()
+        });
+        actions.push(WidgetAction {
+            id: action,
+            title: action_title,
+            toolbar_title: Some(toolbar.into()),
+            search_aliases: Some(vec![english_title]),
+            ..Default::default()
+        });
+    }
+    let card = WidgetSnapshot {
+        items: Some(items),
+        actions: Some(actions),
+        card_action_ids: Some(vec![]),
+        empty_state: Some(WidgetEmptyState {
+            title: "i18n:widget_empty".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    Ok(wox_plugin::GetWidgetSnapshotsResult {
+        snapshots: option
+            .instances
+            .into_iter()
+            .filter(|r| r.widget_id == WIDGET_ID)
+            .map(|r| WidgetSnapshot {
+                instance_id: r.instance_id,
+                ..card.clone()
+            })
+            .collect(),
+    })
+}
+
+pub(super) fn widget_action(
+    plugin: &super::MoodistPlugin,
+    ctx: &Context,
+    api: &WoxApi,
+    option: wox_plugin::RunWidgetActionOption,
+) -> PluginResult<wox_plugin::RunWidgetActionResult> {
+    let Some(name) = option.action_id.strip_prefix("play/") else {
+        return Ok(Default::default());
+    };
+    if option.widget_id != WIDGET_ID {
+        return Ok(Default::default());
+    }
+    let Some(mix) = load_mixes(ctx, api)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|m| m.name == name)
+    else {
+        return Ok(Default::default());
+    };
+    // The visible snapshot may predate a query action or another double-click.
+    let playing = plugin.state.lock().unwrap().playing_snapshot();
+    if mix.is_playing(&playing) {
+        let tracks = playing.iter().map(|(id, track)| (id.as_str(), track));
+        set_mix_paused(ctx, api, &plugin.state, tracks, true)?;
+    } else {
+        play_mix(ctx, api, &plugin.state, &mix)?;
+    }
+    Ok(wox_plugin::RunWidgetActionResult { success: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widget_pauses_only_the_fully_playing_preset() {
+        let mix = SoundMix {
+            name: "Rain".into(),
+            tracks: BTreeMap::from([("frog".into(), 40), ("heavy-rain".into(), 80)]),
+        };
+        let mut state = MoodistState::default();
+        for (id, volume) in &mix.tracks {
+            state.sessions.insert(
+                id.clone(),
+                SoundSession {
+                    session_id: id.clone(),
+                    volume: *volume,
+                    paused: false,
+                },
+            );
+        }
+        assert!(mix.is_playing(&state.playing_snapshot()));
+        state.sessions.get_mut("frog").unwrap().paused = true;
+        assert!(!mix.is_playing(&state.playing_snapshot()));
+        let frog = state.sessions.get_mut("frog").unwrap();
+        frog.paused = false;
+        frog.volume = 60;
+        assert!(!mix.is_playing(&state.playing_snapshot()));
+    }
 }

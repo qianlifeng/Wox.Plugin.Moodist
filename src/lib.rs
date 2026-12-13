@@ -134,15 +134,28 @@ pub const SOUNDS: &[SoundDef] = &[
 ];
 
 #[derive(Debug, Clone)]
-struct PlayingTrack {
+struct SoundSession {
     session_id: String,
     volume: i32,
+    paused: bool,
 }
 
 #[derive(Debug, Default)]
 struct MoodistState {
-    playing: HashMap<String, PlayingTrack>,
+    sessions: HashMap<String, SoundSession>,
     play_counts: HashMap<String, u64>,
+}
+
+impl MoodistState {
+    fn playing(&self) -> impl Iterator<Item = (&String, &SoundSession)> {
+        self.sessions.iter().filter(|(_, track)| !track.paused)
+    }
+
+    fn playing_snapshot(&self) -> HashMap<String, SoundSession> {
+        self.playing()
+            .map(|(id, track)| (id.clone(), track.clone()))
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -157,11 +170,11 @@ fn clamp_volume(v: i32) -> i32 {
 fn forget_session(state: &Mutex<MoodistState>, sound_id: &str, session_id: &str) {
     let mut guard = state.lock().unwrap();
     if guard
-        .playing
+        .sessions
         .get(sound_id)
         .is_some_and(|track| track.session_id == session_id)
     {
-        guard.playing.remove(sound_id);
+        guard.sessions.remove(sound_id);
     }
 }
 
@@ -171,7 +184,7 @@ fn start_sound(
     state: &Arc<Mutex<MoodistState>>,
     sound: &SoundDef,
     volume: i32,
-) -> Result<PlayingTrack, String> {
+) -> Result<SoundSession, String> {
     let sound_id = sound.id;
     let event_state = Arc::clone(state);
     let res = api.play_audio(
@@ -188,14 +201,15 @@ fn start_sound(
     if !res.success {
         return Err(res.err_msg);
     }
-    let track = PlayingTrack {
+    let track = SoundSession {
         session_id: res.session_id,
         volume,
+        paused: false,
     };
     state
         .lock()
         .unwrap()
-        .playing
+        .sessions
         .insert(sound_id.to_string(), track.clone());
     Ok(track)
 }
@@ -217,6 +231,39 @@ fn stop_sound(
     res.success
 }
 
+// Update the matching session only after the audio backend accepts the command.
+fn set_sound_paused(
+    ctx: &Context,
+    api: &WoxApi,
+    state: &Mutex<MoodistState>,
+    sound_id: &str,
+    track: &SoundSession,
+    paused: bool,
+) -> Result<(), String> {
+    let action = if paused {
+        AudioControlAction::Pause
+    } else {
+        AudioControlAction::Resume
+    };
+    let result = api.control_audio(ctx, ControlAudioOption::new(&track.session_id, action));
+    if !result.success {
+        return Err(format!(
+            "Could not {action:?} {sound_id}: {}",
+            result.err_msg
+        ));
+    }
+    if let Some(current) = state
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(sound_id)
+        .filter(|current| current.session_id == track.session_id)
+    {
+        current.paused = paused;
+    }
+    Ok(())
+}
+
 fn set_sound_volume(
     ctx: &Context,
     api: &WoxApi,
@@ -229,7 +276,7 @@ fn set_sound_volume(
     if res.success {
         let mut guard = state.lock().unwrap();
         if let Some(track) = guard
-            .playing
+            .sessions
             .get_mut(sound_id)
             .filter(|track| track.session_id == session_id)
         {
@@ -240,8 +287,8 @@ fn set_sound_volume(
 }
 
 fn stop_all_sessions(ctx: &Context, api: &WoxApi, state: &Mutex<MoodistState>) {
-    let playing = state.lock().unwrap().playing.clone();
-    for (sound_id, track) in playing {
+    let sessions = state.lock().unwrap().sessions.clone();
+    for (sound_id, track) in sessions {
         stop_sound(ctx, api, state, &sound_id, &track.session_id);
     }
 }
@@ -270,7 +317,7 @@ fn load_play_counts(ctx: &Context, api: &WoxApi) -> HashMap<String, u64> {
 
 fn sort_indices(
     indices: &mut [(usize, i64)],
-    playing: &HashMap<String, PlayingTrack>,
+    playing: &HashMap<String, SoundSession>,
     play_counts: &HashMap<String, u64>,
     has_search: bool,
 ) {
@@ -331,7 +378,7 @@ fn build_sound_actions(
     ctx: &Context,
     api: &WoxApi,
     sound: &'static SoundDef,
-    track: Option<&PlayingTrack>,
+    track: Option<&SoundSession>,
     playing_count: usize,
     state: &Arc<Mutex<MoodistState>>,
 ) -> Vec<QueryResultAction> {
@@ -376,7 +423,14 @@ fn build_sound_actions(
                 }
                 let (updated_track, playing_count) = {
                     let guard = volume_state.lock().unwrap();
-                    (guard.playing.get(sound.id).cloned(), guard.playing.len())
+                    (
+                        guard
+                            .sessions
+                            .get(sound.id)
+                            .filter(|track| !track.paused)
+                            .cloned(),
+                        guard.playing().count(),
+                    )
                 };
                 if let Some(track) = updated_track {
                     let tails = build_playing_tails(cb_ctx, cb_api, track.volume);
@@ -409,16 +463,23 @@ fn build_sound_actions(
     } else {
         let state_for_play = Arc::clone(state);
         let play_action = api.action(ctx, "i18n:action_play", move |cb_ctx, cb_api, _| {
-            if state_for_play
+            let existing = state_for_play
                 .lock()
                 .unwrap()
-                .playing
-                .contains_key(sound.id)
-            {
-                return;
-            }
-            cb_api.log(cb_ctx, LogLevel::Info, format!("Playing {}", sound.name));
-            if let Err(err) = start_sound(cb_ctx, cb_api, &state_for_play, sound, DEFAULT_VOLUME) {
+                .sessions
+                .get(sound.id)
+                .cloned();
+            let result = match existing {
+                Some(track) if track.paused => {
+                    set_sound_paused(cb_ctx, cb_api, &state_for_play, sound.id, &track, false)
+                }
+                Some(_) => return,
+                None => {
+                    cb_api.log(cb_ctx, LogLevel::Info, format!("Playing {}", sound.name));
+                    start_sound(cb_ctx, cb_api, &state_for_play, sound, DEFAULT_VOLUME).map(|_| ())
+                }
+            };
+            if let Err(err) = result {
                 if !err.is_empty() {
                     cb_api.show_toast_msg(cb_ctx, ShowToastMsgOption::new(err));
                 }
@@ -463,7 +524,7 @@ fn build_sound_result(
     idx: usize,
     match_score: i64,
     has_search: bool,
-    track: Option<&PlayingTrack>,
+    track: Option<&SoundSession>,
     play_count: u64,
     playing_count: usize,
     state: &Arc<Mutex<MoodistState>>,
@@ -514,7 +575,7 @@ fn build_stop_all_result(
     api: &WoxApi,
     state: &Arc<Mutex<MoodistState>>,
 ) -> QueryResult {
-    let active_count = state.lock().unwrap().playing.len();
+    let active_count = state.lock().unwrap().playing().count();
     let subtitle = if active_count > 0 {
         api.get_translation(ctx, "i18n:stop_all_subtitle")
             .replacen("%d", &active_count.to_string(), 1)
@@ -543,6 +604,25 @@ fn build_stop_all_result(
 }
 
 impl WoxPlugin for MoodistPlugin {
+    fn get_widget_snapshots(
+        &mut self,
+        ctx: &Context,
+        api: &WoxApi,
+        option: wox_plugin::GetWidgetSnapshotsOption,
+    ) -> PluginResult<wox_plugin::GetWidgetSnapshotsResult> {
+        let playing = self.state.lock().unwrap().playing_snapshot();
+        mixes::snapshots(ctx, api, option, &playing)
+    }
+
+    fn run_widget_action(
+        &mut self,
+        ctx: &Context,
+        api: &WoxApi,
+        option: wox_plugin::RunWidgetActionOption,
+    ) -> PluginResult<wox_plugin::RunWidgetActionResult> {
+        mixes::widget_action(self, ctx, api, option)
+    }
+
     fn init(&mut self, ctx: &Context, api: &WoxApi, _params: InitParams) -> PluginResult<()> {
         let counts = load_play_counts(ctx, api);
         self.state.lock().unwrap().play_counts = counts;
@@ -602,7 +682,7 @@ impl WoxPlugin for MoodistPlugin {
 
         let (playing_snapshot, counts_snapshot) = {
             let guard = self.state.lock().unwrap();
-            (guard.playing.clone(), guard.play_counts.clone())
+            (guard.playing_snapshot(), guard.play_counts.clone())
         };
 
         sort_indices(
@@ -668,7 +748,7 @@ impl WoxPlugin for MoodistPlugin {
             let playing_snapshot = self
                 .state
                 .lock()
-                .map(|guard| guard.playing.clone())
+                .map(|guard| guard.playing_snapshot())
                 .unwrap_or_default();
             return mixes::restore_result(ctx, api, name, &playing_snapshot, &self.state);
         }
@@ -689,7 +769,7 @@ impl WoxPlugin for MoodistPlugin {
         };
         let (playing_snapshot, counts_snapshot) = {
             let guard = self.state.lock().unwrap();
-            (guard.playing.clone(), guard.play_counts.clone())
+            (guard.playing_snapshot(), guard.play_counts.clone())
         };
         let play_count = counts_snapshot.get(sound.id).copied().unwrap_or(0);
         Ok(Some(build_sound_result(
@@ -766,9 +846,10 @@ mod tests {
         let api = WoxApi;
         let state = Arc::new(Mutex::new(MoodistState::default()));
         let sound = &SOUNDS[0];
-        let track = PlayingTrack {
+        let track = SoundSession {
             session_id: "s1".into(),
             volume: 80,
+            paused: false,
         };
 
         for (track, playing_count, expected) in [
@@ -798,9 +879,10 @@ mod tests {
         let mut playing = HashMap::new();
         playing.insert(
             "heavy-rain".to_string(),
-            PlayingTrack {
+            SoundSession {
                 session_id: "s1".to_string(),
                 volume: 100,
+                paused: false,
             },
         );
         let mut counts = HashMap::new();
